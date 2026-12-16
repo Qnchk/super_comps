@@ -33,6 +33,15 @@ const double h1 = (B1 - A1)/M, h2 = (B2 - A2)/N;
 const double h = std::max(h1, h2);
 const double eps = h * h;
 
+void check(cudaError_t status)
+{
+    if (status != cudaSuccess)
+    {
+        std::cerr << "CUDA: " << cudaGetErrorString(status) << '\n';
+        MPI_Abort(MPI_COMM_WORLD, 1);
+    }
+}
+
 
 bool inside(double x, double y) 
 {
@@ -307,6 +316,40 @@ __global__ void dot_finish(const double* partial, int warps, double* answer)
     }
 }
 
+
+// Буфер состоит из четырех подряд идущих участков: left, right, bottom, top.
+__global__ void pack_edges(const double* u, double* edge, int nx, int ny, int stride)
+{
+    int q = blockIdx.x * blockDim.x + threadIdx.x;
+    if (q < ny)
+    {
+        edge[q] = u[stride + q + 1];
+        edge[ny + q] = u[nx * stride + q + 1];
+    }
+    if (q < nx)
+    {
+        int k = (q + 1) * stride;
+        edge[2 * ny + q] = u[k + 1];
+        edge[2 * ny + nx + q] = u[k + ny];
+    }
+}
+
+__global__ void unpack_edges(const double* edge, double* u, int nx, int ny, int stride)
+{
+    int q = blockIdx.x * blockDim.x + threadIdx.x;
+    if (q < ny)
+    {
+        u[q + 1] = edge[q];
+        u[(nx + 1) * stride + q + 1] = edge[ny + q];
+    }
+    if (q < nx)
+    {
+        int k = (q + 1) * stride;
+        u[k] = edge[2 * ny + q];
+        u[k + ny + 1] = edge[2 * ny + nx + q];
+    }
+}
+
 // Собственные узлы имеют индексы 1..n_x, 1..n_y.
 // В каждом направлении есть ещё два слоя для соседних значений.
 struct Block
@@ -319,6 +362,27 @@ struct Block
     int nx, ny, stride;
     int left, right, bottom, top;
 };
+
+
+void exchange(double* u, const Block& b, double* edge_gpu, double* send, double* recv)
+{
+    int nx = b.nx, ny = b.ny;
+    int count = 2 * (nx + ny);
+    int blocks = (std::max(nx, ny) + THREADS - 1) / THREADS;
+    pack_edges<<<blocks, THREADS>>>(u, edge_gpu, nx, ny, b.stride);
+    check(cudaGetLastError());
+    check(cudaMemcpy(send, edge_gpu, (count) * sizeof(double), cudaMemcpyDeviceToHost));
+
+    // recv заполнен нулями при создании. MPI_PROC_NULL сохраняет внешний край.
+    MPI_Sendrecv(send, ny, MPI_DOUBLE, b.left, 0, recv + ny, ny, MPI_DOUBLE, b.right, 0, b.comm, MPI_STATUS_IGNORE);
+    MPI_Sendrecv(send + ny, ny, MPI_DOUBLE, b.right, 1, recv, ny, MPI_DOUBLE, b.left, 1, b.comm, MPI_STATUS_IGNORE);
+    MPI_Sendrecv(send + 2*ny, nx, MPI_DOUBLE, b.bottom, 2,recv + 2*ny + nx, nx, MPI_DOUBLE, b.top, 2, b.comm, MPI_STATUS_IGNORE);
+    MPI_Sendrecv(send + 2*ny + nx, nx, MPI_DOUBLE, b.top, 3,recv + 2*ny, nx, MPI_DOUBLE, b.bottom, 3, b.comm, MPI_STATUS_IGNORE);
+    check(cudaMemcpy(edge_gpu, recv, (count) * sizeof(double), cudaMemcpyHostToDevice));
+    unpack_edges<<<blocks, THREADS>>>(edge_gpu, u, nx, ny, b.stride);
+    check(cudaGetLastError());
+}
+
 
 bool choose_grid(int processes, int dims[2])
 {
@@ -350,16 +414,6 @@ void split(int n, int parts, int coord, int& first, int& count)
     int remainder = n % parts;
     count = base + (coord < remainder);
     first = 1 + coord * base + std::min(coord, remainder);
-}
-
-
-void check(cudaError_t status)
-{
-    if (status != cudaSuccess)
-    {
-        std::cerr << "CUDA: " << cudaGetErrorString(status) << '\n';
-        MPI_Abort(MPI_COMM_WORLD, 1);
-    }
 }
 
 double* device_array(int count)
@@ -413,6 +467,32 @@ int main(int argc, char** argv)
         return 1;
     }
 
+    // код для проверки что каждый процесс берет свою видеокарту
+    MPI_Comm local;
+    MPI_Comm_split_type(MPI_COMM_WORLD, MPI_COMM_TYPE_SHARED,
+                        rank, MPI_INFO_NULL, &local);
+
+    int local_rank;
+    MPI_Comm_rank(local, &local_rank);
+    MPI_Comm_free(&local);
+
+    int devices;
+    check(cudaGetDeviceCount(&devices));
+    if (devices == 0)
+    {
+        if (rank == 0) std::cerr << "No CUDA device\n";
+        MPI_Abort(MPI_COMM_WORLD, 1);
+    }
+
+    int device = local_rank % devices;
+    check(cudaSetDevice(device));
+    check(cudaFree(0));
+
+    char pci_bus[32];
+    check(cudaDeviceGetPCIBusId(pci_bus, sizeof(pci_bus), device));
+    cout << "rank=" << rank << " local_rank=" << local_rank << " visible_gpus=" << devices << " device=" << device << " pci_bus=" << pci_bus << std::endl;
+    // конец блока проверки что каждый процесс берет свою видюху          
+
     Block b;
     int periods[2] = {0, 0}, coords[2];
     MPI_Cart_create(MPI_COMM_WORLD, 2, dims, periods, 0, &b.comm);
@@ -427,6 +507,7 @@ int main(int argc, char** argv)
     int size = (b.nx + 2) * b.stride;
     int count = b.nx * b.ny;
     int blocks = (count + THREADS - 1) / THREADS;
+    int edge_count = 2 * (b.nx + b.ny);
     int partial_count = 2 * std::min(256, blocks) * THREADS / WARP;
     int max_iterations = (M - 1) * (N - 1);
 
@@ -452,6 +533,18 @@ int main(int argc, char** argv)
     double* Ap = device_array(size);
     double* partial = device_array(partial_count);
     double* answer = device_array(2);
+    double* edge_gpu = 0;
+    double *send = 0, *recv = 0;
+    
+    if (processes > 1)
+    {
+        edge_gpu = device_array(edge_count);
+        check(cudaMallocHost((void**)&send, edge_count * sizeof(double)));
+        check(cudaMallocHost((void**)&recv, edge_count * sizeof(double)));
+        std::fill(recv, recv + edge_count, 0.0);
+    }
+
+
     check(cudaMemcpy(gd, d.data(), (size) * sizeof(double), cudaMemcpyHostToDevice));
     check(cudaMemcpy(gB, B.data(), (size) * sizeof(double), cudaMemcpyHostToDevice));
     check(cudaMemset(w, 0, size * sizeof(double)));
@@ -468,6 +561,10 @@ int main(int argc, char** argv)
     double loop_start = MPI_Wtime();
     while (iterations < max_iterations && !converged)
     {
+        if (processes > 1)
+        {
+            exchange(p, b, edge_gpu, send, recv);
+        }
         apply_A<<<blocks, THREADS>>>(p, gd, Ap, count, b.ny, b.stride, h1, h2);
         check(cudaGetLastError());
          // Одна редукция для (Ap,p) и (p,p).
@@ -491,6 +588,10 @@ int main(int argc, char** argv)
     double max_solve[2];
     MPI_Reduce(solve_times, max_solve, 2, MPI_DOUBLE, MPI_MAX, 0, b.comm);
     // Пересчитываем невязку после основного цикла подсчета.
+    if (processes > 1) 
+    {
+        exchange(w, b, edge_gpu, send, recv);
+    }
     apply_A<<<blocks, THREADS>>>(w, gd, Ap, count, b.ny, b.stride, h1, h2);
     check(cudaGetLastError());
     residual<<<blocks, THREADS>>>(gB, Ap, r, count, b.ny, b.stride);
@@ -510,6 +611,12 @@ int main(int argc, char** argv)
     for (double* ptr : {gd, gB, w, r, z, p, partial, answer})
     {
         check(cudaFree(ptr));
+    }
+    if (processes > 1)
+    {
+        check(cudaFree(edge_gpu));
+        check(cudaFreeHost(send));
+        check(cudaFreeHost(recv));
     }
     MPI_Comm_free(&b.comm);
     check(cudaDeviceReset());
