@@ -14,6 +14,39 @@ __device__ int grid_index(int q, int ny, int stride)
     return (q / ny + 1) * stride + q % ny + 1;
 }
 
+// Буфер состоит из четырех подряд идущих участков: left, right, bottom, top.
+__global__ void pack_edges(const double* u, double* edge, int nx, int ny, int stride)
+{
+    int q = blockIdx.x * blockDim.x + threadIdx.x;
+    if (q < ny)
+    {
+        edge[q] = u[stride + q + 1];
+        edge[ny + q] = u[nx * stride + q + 1];
+    }
+    if (q < nx)
+    {
+        int k = (q + 1) * stride;
+        edge[2 * ny + q] = u[k + 1];
+        edge[2 * ny + nx + q] = u[k + ny];
+    }
+}
+
+__global__ void unpack_edges(const double* edge, double* u, int nx, int ny, int stride)
+{
+    int q = blockIdx.x * blockDim.x + threadIdx.x;
+    if (q < ny)
+    {
+        u[q + 1] = edge[q];
+        u[(nx + 1) * stride + q + 1] = edge[ny + q];
+    }
+    if (q < nx)
+    {
+        int k = (q + 1) * stride;
+        u[k] = edge[2 * ny + q];
+        u[k + ny + 1] = edge[2 * ny + nx + q];
+    }
+}
+
 void check(cudaError_t status)
 {  
     if (status != cudaSuccess)
@@ -91,14 +124,15 @@ int main()
     int size = (nx + 2) * stride, count = nx * ny;
     int blocks = (count + THREADS - 1) / THREADS;
     int warps = blocks * THREADS / WARP;
-    std::vector<double> u(size), result(size, 0);
+    int edges = 2 * (nx + ny);
+    std::vector<double> u(size), result(size, 0), packed(edges);
     double expected_dot = 0, expected_norm = 0;
     std::srand(42);
     for (int k = 0; k < size; k++) 
     {
         u[k] = (std::rand() % 17 - 8) / 8.0;
     }   
-    double *gpu_u, *gpu_d, *gpu_Au, *partial, *answer;
+    double *gpu_u, *gpu_d, *gpu_Au, *partial, *answer, *edge;
     check(cudaMalloc((void**)&gpu_u, size * sizeof(double)));
     check(cudaMalloc((void**)&gpu_d, size * sizeof(double)));
     check(cudaMalloc((void**)&gpu_Au, size * sizeof(double)));
@@ -108,6 +142,7 @@ int main()
     std::vector<double> d(size, 4.0);
     check(cudaMemcpy(gpu_d, d.data(), size * sizeof(double), cudaMemcpyHostToDevice));
     check(cudaMemset(gpu_Au, 0, size * sizeof(double)));
+    check(cudaMalloc((void**)&edge, edges * sizeof(double)));
 
     apply_A<<<blocks, THREADS>>>(gpu_u, gpu_d, gpu_Au, count, ny, stride, 1, 1);
     dot_partial<<<blocks, THREADS>>>(gpu_Au, gpu_u, gpu_u, partial, count, ny, stride);
@@ -136,12 +171,45 @@ int main()
         }
     }
     if (dots[0] != expected_dot || dots[1] != expected_norm) ok = false;
+
+
+    pack_edges<<<1, THREADS>>>(gpu_u, edge, nx, ny, stride);
+    unpack_edges<<<1, THREADS>>>(edge, gpu_Au, nx, ny, stride);
+    check(cudaGetLastError());
+    check(cudaMemcpy(packed.data(), edge, edges * sizeof(double), cudaMemcpyDeviceToHost));
+    check(cudaMemcpy(result.data(), gpu_Au, size * sizeof(double), cudaMemcpyDeviceToHost));
+    for (int j = 1; j <= ny; j++)
+    {
+        if (packed[j-1] != u[stride+j] || packed[ny+j-1] != u[nx*stride+j])
+        {
+            ok = false;
+        }
+        if (result[j] != u[stride+j] || result[(nx+1)*stride+j] != u[nx*stride+j])
+        {
+            ok = false;
+        }
+    }
+    for (int i = 1; i <= nx; i++)
+    {
+        int k = i * stride;
+        if (packed[2*ny+i-1] != u[k+1] || packed[2*ny+nx+i-1] != u[k+ny])
+        {
+            ok = false;
+        }
+        if (result[k] != u[k+1] || result[k+ny+1] != u[k+ny])
+        {
+            ok = false;
+        }
+        
+    }
+
     check(cudaFree(gpu_u));
     check(cudaFree(gpu_d));
     check(cudaFree(gpu_Au));
     // cout<< (ok ? "apply_A: OK" : "apply_A: failed") << endl;
     check(cudaFree(partial));
     check(cudaFree(answer));
-    cout<<(ok ? "apply_A and dot: OK" : "apply_A and dot: failed")<<endl;
+    check(cudaFree(edge));
+    cout<<(ok ? "ALL CUDA checks: OK" : "ALL CUDA checks: failed")<<endl;
     return 0;
 }
