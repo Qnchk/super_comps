@@ -522,8 +522,6 @@ int main(int argc, char** argv)
         }
         
     }
-    MPI_Barrier(b.comm);
-    double start = MPI_Wtime();
     double* gd = device_array(size);
     double* gB = device_array(size);
     double* w = device_array(size);
@@ -558,7 +556,8 @@ int main(int argc, char** argv)
     double rho = sums[0], step_norm = 0;
     int iterations = 0;
     bool converged = rho == 0;
-    double loop_start = MPI_Wtime();
+    MPI_Barrier(b.comm);
+    double work_start = MPI_Wtime();
     while (iterations < max_iterations && !converged)
     {
         if (processes > 1)
@@ -583,10 +582,6 @@ int main(int argc, char** argv)
         rho = rho_new;
     }
     check(cudaDeviceSynchronize());
-    double solve_end = MPI_Wtime();
-    double solve_times[] = {solve_end - start, solve_end - loop_start};
-    double max_solve[2];
-    MPI_Reduce(solve_times, max_solve, 2, MPI_DOUBLE, MPI_MAX, 0, b.comm);
     // Пересчитываем невязку после основного цикла подсчета.
     if (processes > 1) 
     {
@@ -607,6 +602,9 @@ int main(int argc, char** argv)
         check(cudaMemcpy(&own, w + i*b.stride + j, (1) * sizeof(double), cudaMemcpyDeviceToHost));
     }
     MPI_Reduce(&own, &center, 1, MPI_DOUBLE, MPI_SUM, 0, b.comm);
+    double local_work_time = MPI_Wtime() - work_start;
+    double work_time = 0.0;
+    MPI_Reduce(&local_work_time, &work_time, 1, MPI_DOUBLE, MPI_MAX, 0, b.comm);
 
     for (double* ptr : {gd, gB, w, r, z, p, partial, answer})
     {
@@ -625,7 +623,7 @@ int main(int argc, char** argv)
     {
         cout << std::setprecision(12);
         cout << "M=" << M << " N=" << N << " processes=" << processes << " domain_grid=" << dims[0] << 'x' << dims[1] << '\n';
-        cout << "time=" << max_solve[0] << " loop_time=" << max_solve[1] << '\n';
+        cout << "work_time=" << work_time << '\n';
         cout << "iterations=" << iterations << " max_iterations=" << max_iterations << " step_norm=" << step_norm << " converged=" << converged << '\n';
         cout << "w=" << center << '\n';
         cout << "relative_residual=" << relative_residual << '\n';
