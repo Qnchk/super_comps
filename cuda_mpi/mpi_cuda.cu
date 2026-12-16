@@ -5,6 +5,8 @@
 #include <cmath>
 #include <initializer_list>
 #include <vector>
+#include <cstdlib>
+#include <iomanip>
 
 using namespace std;
 
@@ -30,7 +32,6 @@ static_assert(M >= 2 && N >= 2, "Grid sizes must be at least 2");
 const double h1 = (B1 - A1)/M, h2 = (B2 - A2)/N; 
 const double h = std::max(h1, h2);
 const double eps = h * h;
-
 
 
 bool inside(double x, double y) 
@@ -208,6 +209,17 @@ __device__ int grid_index(int q, int ny, int stride)
     return (q / ny + 1) * stride + q % ny + 1;
 }
 
+__global__ void apply_A(const double* u, const double* d, double* Au, int count, int ny, int stride, double h1, double h2)
+{
+    int q = blockIdx.x * blockDim.x + threadIdx.x;
+    if (q >= count) 
+    {
+        return;
+    }
+    int k = grid_index(q, ny, stride);
+    Au[k] = d[k] * u[k] - (u[k - stride] + u[k + stride]) / (h1 * h1) - (u[k - 1] + u[k + 1]) / (h2 * h2);
+}
+
 __global__ void init_vectors(const double* B, const double* d, double* r, double* z, double* p, int count, int ny, int stride)
 {
     int q = blockIdx.x * blockDim.x + threadIdx.x;
@@ -218,6 +230,24 @@ __global__ void init_vectors(const double* B, const double* d, double* r, double
     r[k] = B[k];
     z[k] = r[k] / d[k];
     p[k] = z[k];
+}
+
+__global__ void update(double* w, double* r, double* z, const double* p, const double* Ap, const double* d, double alpha, int count, int ny, int stride)
+{
+    int q = blockIdx.x * blockDim.x + threadIdx.x;
+    if (q >= count) return;
+    int k = grid_index(q, ny, stride);
+    w[k] += alpha * p[k];
+    r[k] -= alpha * Ap[k];
+    z[k] = r[k] / d[k];
+}
+
+__global__ void update_p(double* p, const double* z, double beta, int count, int ny, int stride)
+{
+    int q = blockIdx.x * blockDim.x + threadIdx.x;
+    if (q >= count) return;
+    int k = grid_index(q, ny, stride);
+    p[k] = z[k] + beta * p[k];
 }
 
 __device__ double warp_sum(double sum)
@@ -389,6 +419,8 @@ int main(int argc, char** argv)
     int count = b.nx * b.ny;
     int blocks = (count + THREADS - 1) / THREADS;
     int partial_count = 2 * std::min(256, blocks) * THREADS / WARP;
+    int max_iterations = (M - 1) * (N - 1);
+
     std::vector<double> d(size, 0), B(size, 0);
     for (int i = 1; i <= b.nx; i++)
     {
@@ -400,13 +432,15 @@ int main(int argc, char** argv)
         }
         
     }
-
+    MPI_Barrier(b.comm);
+    double start = MPI_Wtime();
     double* gd = device_array(size);
     double* gB = device_array(size);
     double* w = device_array(size);
     double* r = device_array(size);
     double* z = device_array(size);
     double* p = device_array(size);
+    double* Ap = device_array(size);
     double* partial = device_array(partial_count);
     double* answer = device_array(2);
     check(cudaMemcpy(gd, d.data(), (size) * sizeof(double), cudaMemcpyHostToDevice));
@@ -418,23 +452,45 @@ int main(int argc, char** argv)
     
     double sums[2];
     scalar(r, z, 0, partial, answer, sums, b, processes);
-    double rho = sums[0];
-    double local_rho = 0;
-    for (int i = 1; i <= b.nx; i++)
-    {
-        for (int j = 1; j <= b.ny; j++)
-        {
-            int k = i * b.stride + j;
-            local_rho += B[k] * (B[k] / d[k]) * h1 * h2;
-        }
-    }
-    double expected_rho = 0;
-    MPI_Allreduce(&local_rho, &expected_rho, 1, MPI_DOUBLE, MPI_SUM, b.comm);
-    bool ok = expected_rho > 0 && std::abs(rho - expected_rho) <= 1e-12 * expected_rho;
 
-    if (rank == 0){
-        cout << "rho=" << rho << " rho_cpu=" << expected_rho << (ok ? " OK" : " failed") << '\n';
+    double rho = sums[0], step_norm = 0;
+    int iterations = 0;
+    bool converged = rho == 0;
+    double loop_start = MPI_Wtime();
+    while (iterations < max_iterations && !converged)
+    {
+        apply_A<<<blocks, THREADS>>>(p, gd, Ap, count, b.ny, b.stride, h1, h2);
+        check(cudaGetLastError());
+         // Одна редукция для (Ap,p) и (p,p).
+        scalar(Ap, p, p, partial, answer, sums, b, processes);
+        double alpha = rho / sums[0];
+        step_norm = std::abs(alpha) * std::sqrt(sums[1]);
+        update<<<blocks, THREADS>>>(w, r, z, p, Ap, gd, alpha, count, b.ny, b.stride);
+        check(cudaGetLastError());
+        iterations++;
+        scalar(r, z, 0, partial, answer, sums, b, processes);
+        double rho_new = sums[0];
+        converged = step_norm < 1e-8 || rho_new == 0;
+        if (converged) break;
+        update_p<<<blocks, THREADS>>>(p, z, rho_new / rho, count, b.ny, b.stride);
+        check(cudaGetLastError());
+        rho = rho_new;
     }
+    check(cudaDeviceSynchronize());
+    double solve_end = MPI_Wtime();
+    double solve_times[] = {solve_end - start, solve_end - loop_start};
+    double max_solve[2];
+    MPI_Reduce(solve_times, max_solve, 2, MPI_DOUBLE, MPI_MAX, 0, b.comm);
+    
+    int i = M / 2 - first_i + 1;
+    int j = N / 2 - first_j + 1;
+    double own = 0, center = 0;
+    if (1 <= i && i <= b.nx && 1 <= j && j <= b.ny)
+    {
+        check(cudaMemcpy(&own, w + i*b.stride + j, (1) * sizeof(double), cudaMemcpyDeviceToHost));
+    }
+    MPI_Reduce(&own, &center, 1, MPI_DOUBLE, MPI_SUM, 0, b.comm);
+
     for (double* ptr : {gd, gB, w, r, z, p, partial, answer})
     {
         check(cudaFree(ptr));
@@ -442,5 +498,13 @@ int main(int argc, char** argv)
     MPI_Comm_free(&b.comm);
     check(cudaDeviceReset());
     MPI_Finalize();
+    if (rank == 0)
+    {
+        cout << std::setprecision(12);
+        cout << "M=" << M << " N=" << N << " processes=" << processes << " domain_grid=" << dims[0] << 'x' << dims[1] << '\n';
+        cout << "time=" << max_solve[0] << " loop_time=" << max_solve[1] << '\n';
+        cout << "iterations=" << iterations << " max_iterations=" << max_iterations << " step_norm=" << step_norm << " converged=" << converged << '\n';
+        cout << "w=" << center << '\n';
+    }
     return 0;
 }
