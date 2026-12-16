@@ -200,6 +200,74 @@ double B_i_j(int i, int j)
     return base;
 }
 
+const int THREADS = 256;
+const int WARP = 32;
+
+__device__ int grid_index(int q, int ny, int stride)
+{
+    return (q / ny + 1) * stride + q % ny + 1;
+}
+
+__global__ void init_vectors(const double* B, const double* d, double* r, double* z, double* p, int count, int ny, int stride)
+{
+    int q = blockIdx.x * blockDim.x + threadIdx.x;
+    if (q >= count){
+        return;
+    }
+    int k = grid_index(q, ny, stride);
+    r[k] = B[k];
+    z[k] = r[k] / d[k];
+    p[k] = z[k];
+}
+
+__device__ double warp_sum(double sum)
+{
+    for (int step = WARP / 2; step > 0; step /= 2)
+    {
+        sum += __shfl_down_sync(0xffffffffu, sum, step);
+    }
+    return sum;
+}
+
+// По одному частичному результату на warp в глобальной памяти.
+// Если second задан, одновременно считаем второе произведение (second, second).
+__global__ void dot_partial(const double* a, const double* b, const double* second, double* partial, int count, int ny, int stride)
+{
+    int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    double sum = 0, sum2 = 0;
+    for (int q = tid; q < count; q += blockDim.x * gridDim.x)
+    {
+        int k = grid_index(q, ny, stride);
+        sum += a[k] * b[k];
+        if (second) sum2 += second[k] * second[k];
+    }
+    sum = warp_sum(sum);
+    sum2 = warp_sum(sum2);
+    if (tid % WARP == 0)
+    {
+        partial[2 * (tid / WARP)] = sum;
+        partial[2 * (tid / WARP) + 1] = sum2;
+    }
+}
+
+// Второе ядро, один warp. Все потоки участвуют в shuffle, даже с нулевым вкладом.
+__global__ void dot_finish(const double* partial, int warps, double* answer)
+{
+    double sum = 0, sum2 = 0;
+    for (int i = threadIdx.x; i < warps; i += WARP)
+    {
+        sum += partial[2 * i];
+        sum2 += partial[2 * i + 1];
+    }
+    sum = warp_sum(sum);
+    sum2 = warp_sum(sum2);
+    if (threadIdx.x == 0)
+    {
+        answer[0] = sum;
+        answer[1] = sum2;
+    }
+}
+
 // Собственные узлы имеют индексы 1..n_x, 1..n_y.
 // В каждом направлении есть ещё два слоя для соседних значений.
 struct Block
@@ -255,6 +323,40 @@ void check(cudaError_t status)
     }
 }
 
+double* device_array(int count)
+{
+    double* data;
+    check(cudaMalloc((void**)&data, count * sizeof(double)));
+    return data;
+}
+
+void scalar(const double* a, const double* b, const double* second, double* partial, double* answer, double result[2], const Block& block, int processes)
+{
+    int count = block.nx * block.ny;
+    int blocks = std::min(256, (count + THREADS - 1) / THREADS);
+    dot_partial<<<blocks, THREADS>>>(a, b, second, partial, count, block.ny, block.stride);
+    dot_finish<<<1, WARP>>>(partial, blocks * THREADS / WARP, answer);
+    check(cudaGetLastError());
+    int numbers = second ? 2 : 1;
+    double local[2];
+    check(cudaMemcpy(local, answer, (numbers) * sizeof(double), cudaMemcpyDeviceToHost));
+    if (processes > 1)
+    {
+        MPI_Allreduce(local, result, numbers, MPI_DOUBLE, MPI_SUM, block.comm);
+    }
+    else
+    {
+        for (int i = 0; i < numbers; i++)
+        {
+            result[i] = local[i];
+        }
+    }
+    for (int i = 0; i < numbers; i++) 
+    {
+        result[i] *= h1*h2;
+    }
+}
+
 
 int main(int argc, char** argv)
 {
@@ -285,6 +387,8 @@ int main(int argc, char** argv)
 
     int size = (b.nx + 2) * b.stride;
     int count = b.nx * b.ny;
+    int blocks = (count + THREADS - 1) / THREADS;
+    int partial_count = 2 * std::min(256, blocks) * THREADS / WARP;
     std::vector<double> d(size, 0), B(size, 0);
     for (int i = 1; i <= b.nx; i++)
     {
@@ -296,20 +400,45 @@ int main(int argc, char** argv)
         }
         
     }
-    cout << "rank=" << rank << " block=" << b.nx << 'x' << b.ny << " first_i=" << first_i << " first_j=" << first_j << std::endl;
-    int global_count = 0;
-    MPI_Reduce(&count, &global_count, 1, MPI_INT, MPI_SUM, 0, b.comm);
-    int i = M / 2 - first_i + 1;
-    int j = N / 2 - first_j + 1;
-    double own[2] = {0, 0}, center[2];
-    if (1 <= i && i <= b.nx && 1 <= j && j <= b.ny)
+
+    double* gd = device_array(size);
+    double* gB = device_array(size);
+    double* w = device_array(size);
+    double* r = device_array(size);
+    double* z = device_array(size);
+    double* p = device_array(size);
+    double* partial = device_array(partial_count);
+    double* answer = device_array(2);
+    check(cudaMemcpy(gd, d.data(), (size) * sizeof(double), cudaMemcpyHostToDevice));
+    check(cudaMemcpy(gB, B.data(), (size) * sizeof(double), cudaMemcpyHostToDevice));
+    check(cudaMemset(w, 0, size * sizeof(double)));
+    check(cudaMemset(p, 0, size * sizeof(double)));
+    init_vectors<<<blocks, THREADS>>>(gB, gd, r, z, p, count, b.ny, b.stride);
+    check(cudaGetLastError());
+    
+    double sums[2];
+    scalar(r, z, 0, partial, answer, sums, b, processes);
+    double rho = sums[0];
+    double local_rho = 0;
+    for (int i = 1; i <= b.nx; i++)
     {
-        own[0] = d[i*b.stride + j];
-        own[1] = B[i*b.stride + j];
+        for (int j = 1; j <= b.ny; j++)
+        {
+            int k = i * b.stride + j;
+            local_rho += B[k] * (B[k] / d[k]) * h1 * h2;
+        }
     }
-    MPI_Reduce(own, center, 2, MPI_DOUBLE, MPI_SUM, 0, b.comm);
-    if (rank == 0)
-    cout << "owned_nodes=" << global_count << " center_d=" << center[0] << " center_B=" << center[1] << '\n';
+    double expected_rho = 0;
+    MPI_Allreduce(&local_rho, &expected_rho, 1, MPI_DOUBLE, MPI_SUM, b.comm);
+    bool ok = expected_rho > 0 && std::abs(rho - expected_rho) <= 1e-12 * expected_rho;
+
+    if (rank == 0){
+        cout << "rho=" << rho << " rho_cpu=" << expected_rho << (ok ? " OK" : " failed") << '\n';
+    }
+    for (double* ptr : {gd, gB, w, r, z, p, partial, answer})
+    {
+        check(cudaFree(ptr));
+    }
     MPI_Comm_free(&b.comm);
     check(cudaDeviceReset());
     MPI_Finalize();
