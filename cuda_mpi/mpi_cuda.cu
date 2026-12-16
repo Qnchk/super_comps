@@ -5,8 +5,8 @@
 #include <cmath>
 #include <initializer_list>
 #include <vector>
-#include <cstdlib>
 #include <iomanip>
+#include <chrono>
 
 using namespace std;
 
@@ -364,23 +364,54 @@ struct Block
 };
 
 
+// Накопленные времена одного MPI-процесса в секундах.
+static double pack_time = 0, unpack_time = 0;
+static double dot_partial_time = 0, dot_finish_time = 0;
+static double copy_h2d_time = 0, copy_d2h_time = 0;
+static double mpi_edges_time = 0, mpi_sums_time = 0;
+static cudaEvent_t gpu_start, gpu_end;
+
+// Вызывается после запуска ядра и ждёт окончания его работы.
+double gpu_elapsed()
+{
+    check(cudaGetLastError());
+    check(cudaEventRecord(gpu_end));
+    check(cudaEventSynchronize(gpu_end));
+    float ms;
+    check(cudaEventElapsedTime(&ms, gpu_start, gpu_end));
+    return ms / 1000.0;
+}
+
+void timed_copy(double* to, const double* from, int count,
+                cudaMemcpyKind kind, double& seconds)
+{
+    const double start = MPI_Wtime();
+    check(cudaMemcpy(to, from, count * sizeof(double), kind));
+    seconds += MPI_Wtime() - start;
+}
+
 void exchange(double* u, const Block& b, double* edge_gpu, double* send, double* recv)
 {
     int nx = b.nx, ny = b.ny;
     int count = 2 * (nx + ny);
     int blocks = (std::max(nx, ny) + THREADS - 1) / THREADS;
+    check(cudaEventRecord(gpu_start));
     pack_edges<<<blocks, THREADS>>>(u, edge_gpu, nx, ny, b.stride);
-    check(cudaGetLastError());
-    check(cudaMemcpy(send, edge_gpu, (count) * sizeof(double), cudaMemcpyDeviceToHost));
+    pack_time += gpu_elapsed();
+    timed_copy(send, edge_gpu, count, cudaMemcpyDeviceToHost, copy_d2h_time);
 
     // recv заполнен нулями при создании. MPI_PROC_NULL сохраняет внешний край.
+    const double exchange_start = MPI_Wtime();
     MPI_Sendrecv(send, ny, MPI_DOUBLE, b.left, 0, recv + ny, ny, MPI_DOUBLE, b.right, 0, b.comm, MPI_STATUS_IGNORE);
     MPI_Sendrecv(send + ny, ny, MPI_DOUBLE, b.right, 1, recv, ny, MPI_DOUBLE, b.left, 1, b.comm, MPI_STATUS_IGNORE);
     MPI_Sendrecv(send + 2*ny, nx, MPI_DOUBLE, b.bottom, 2,recv + 2*ny + nx, nx, MPI_DOUBLE, b.top, 2, b.comm, MPI_STATUS_IGNORE);
     MPI_Sendrecv(send + 2*ny + nx, nx, MPI_DOUBLE, b.top, 3,recv + 2*ny, nx, MPI_DOUBLE, b.bottom, 3, b.comm, MPI_STATUS_IGNORE);
-    check(cudaMemcpy(edge_gpu, recv, (count) * sizeof(double), cudaMemcpyHostToDevice));
+    mpi_edges_time += MPI_Wtime() - exchange_start;
+
+    timed_copy(edge_gpu, recv, count, cudaMemcpyHostToDevice, copy_h2d_time);
+    check(cudaEventRecord(gpu_start));
     unpack_edges<<<blocks, THREADS>>>(edge_gpu, u, nx, ny, b.stride);
-    check(cudaGetLastError());
+    unpack_time += gpu_elapsed();
 }
 
 
@@ -423,19 +454,26 @@ double* device_array(int count)
     return data;
 }
 
-void scalar(const double* a, const double* b, const double* second, double* partial, double* answer, double result[2], const Block& block, int processes)
+void scalar(const double* a, const double* b, const double* second,
+            double* partial, double* answer, double result[2],
+            const Block& block, int processes)
 {
     int count = block.nx * block.ny;
     int blocks = std::min(256, (count + THREADS - 1) / THREADS);
+    check(cudaEventRecord(gpu_start));
     dot_partial<<<blocks, THREADS>>>(a, b, second, partial, count, block.ny, block.stride);
+    dot_partial_time += gpu_elapsed();
+    check(cudaEventRecord(gpu_start));
     dot_finish<<<1, WARP>>>(partial, blocks * THREADS / WARP, answer);
-    check(cudaGetLastError());
+    dot_finish_time += gpu_elapsed();
     int numbers = second ? 2 : 1;
     double local[2];
-    check(cudaMemcpy(local, answer, (numbers) * sizeof(double), cudaMemcpyDeviceToHost));
+    timed_copy(local, answer, numbers, cudaMemcpyDeviceToHost, copy_d2h_time);
     if (processes > 1)
     {
+        const double reduce_start = MPI_Wtime();
         MPI_Allreduce(local, result, numbers, MPI_DOUBLE, MPI_SUM, block.comm);
+        mpi_sums_time += MPI_Wtime() - reduce_start;
     }
     else
     {
@@ -453,6 +491,8 @@ void scalar(const double* a, const double* b, const double* second, double* part
 
 int main(int argc, char** argv)
 {
+    using Clock = std::chrono::steady_clock;
+    const auto program_start = Clock::now();
     MPI_Init(&argc, &argv);
     int rank, processes;
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
@@ -504,6 +544,9 @@ int main(int argc, char** argv)
     split(N - 1, dims[1], coords[1], first_j, b.ny);
     b.stride = b.ny + 2;
 
+    check(cudaEventCreate(&gpu_start));
+    check(cudaEventCreate(&gpu_end));
+
     int size = (b.nx + 2) * b.stride;
     int count = b.nx * b.ny;
     int blocks = (count + THREADS - 1) / THREADS;
@@ -522,6 +565,7 @@ int main(int argc, char** argv)
         }
         
     }
+
     double* gd = device_array(size);
     double* gB = device_array(size);
     double* w = device_array(size);
@@ -543,12 +587,16 @@ int main(int argc, char** argv)
     }
 
 
-    check(cudaMemcpy(gd, d.data(), (size) * sizeof(double), cudaMemcpyHostToDevice));
-    check(cudaMemcpy(gB, B.data(), (size) * sizeof(double), cudaMemcpyHostToDevice));
+    const double initial_copy_start = MPI_Wtime();
+    check(cudaMemcpy(gd, d.data(), size * sizeof(double), cudaMemcpyHostToDevice));
+    check(cudaMemcpy(gB, B.data(), size * sizeof(double), cudaMemcpyHostToDevice));
+    check(cudaDeviceSynchronize());
+    copy_h2d_time += MPI_Wtime() - initial_copy_start;
     check(cudaMemset(w, 0, size * sizeof(double)));
     check(cudaMemset(p, 0, size * sizeof(double)));
+    check(cudaEventRecord(gpu_start));
     init_vectors<<<blocks, THREADS>>>(gB, gd, r, z, p, count, b.ny, b.stride);
-    check(cudaGetLastError());
+    const double init_vectors_time = gpu_elapsed();
     
     double sums[2];
     scalar(r, z, 0, partial, answer, sums, b, processes);
@@ -556,41 +604,52 @@ int main(int argc, char** argv)
     double rho = sums[0], step_norm = 0;
     int iterations = 0;
     bool converged = rho == 0;
+    const double initialization_time = std::chrono::duration<double>(Clock::now() - program_start).count();
+    const double barrier_start = MPI_Wtime();
     MPI_Barrier(b.comm);
-    double work_start = MPI_Wtime();
+    const double work_start = MPI_Wtime();
+    const double mpi_barrier_time = work_start - barrier_start;
+    double apply_time = 0, update_time = 0, update_p_time = 0;
     while (iterations < max_iterations && !converged)
     {
         if (processes > 1)
         {
             exchange(p, b, edge_gpu, send, recv);
         }
+        check(cudaEventRecord(gpu_start));
         apply_A<<<blocks, THREADS>>>(p, gd, Ap, count, b.ny, b.stride, h1, h2);
-        check(cudaGetLastError());
+        apply_time += gpu_elapsed();
          // Одна редукция для (Ap,p) и (p,p).
         scalar(Ap, p, p, partial, answer, sums, b, processes);
         double alpha = rho / sums[0];
         step_norm = std::abs(alpha) * std::sqrt(sums[1]);
+        check(cudaEventRecord(gpu_start));
         update<<<blocks, THREADS>>>(w, r, z, p, Ap, gd, alpha, count, b.ny, b.stride);
-        check(cudaGetLastError());
+        update_time += gpu_elapsed();
         iterations++;
         scalar(r, z, 0, partial, answer, sums, b, processes);
         double rho_new = sums[0];
         converged = step_norm < 1e-8 || rho_new == 0;
         if (converged) break;
+        check(cudaEventRecord(gpu_start));
         update_p<<<blocks, THREADS>>>(p, z, rho_new / rho, count, b.ny, b.stride);
-        check(cudaGetLastError());
+        update_p_time += gpu_elapsed();
         rho = rho_new;
     }
     check(cudaDeviceSynchronize());
+    const double loop_time = MPI_Wtime() - work_start;
+
     // Пересчитываем невязку после основного цикла подсчета.
     if (processes > 1) 
     {
         exchange(w, b, edge_gpu, send, recv);
     }
+    check(cudaEventRecord(gpu_start));
     apply_A<<<blocks, THREADS>>>(w, gd, Ap, count, b.ny, b.stride, h1, h2);
-    check(cudaGetLastError());
+    apply_time += gpu_elapsed();
+    check(cudaEventRecord(gpu_start));
     residual<<<blocks, THREADS>>>(gB, Ap, r, count, b.ny, b.stride);
-    check(cudaGetLastError());
+    const double residual_time = gpu_elapsed();
     scalar(r, r, gB, partial, answer, sums, b, processes);
     double relative_residual = std::sqrt(sums[0] / sums[1]);
     
@@ -599,13 +658,33 @@ int main(int argc, char** argv)
     double own = 0, center = 0;
     if (1 <= i && i <= b.nx && 1 <= j && j <= b.ny)
     {
-        check(cudaMemcpy(&own, w + i*b.stride + j, (1) * sizeof(double), cudaMemcpyDeviceToHost));
+        timed_copy(&own, w + i*b.stride + j, 1, cudaMemcpyDeviceToHost, copy_d2h_time);
     }
+    const double result_start = MPI_Wtime();
     MPI_Reduce(&own, &center, 1, MPI_DOUBLE, MPI_SUM, 0, b.comm);
-    double local_work_time = MPI_Wtime() - work_start;
-    double work_time = 0.0;
-    MPI_Reduce(&local_work_time, &work_time, 1, MPI_DOUBLE, MPI_MAX, 0, b.comm);
+    const double work_end = MPI_Wtime();
+    const double mpi_result_time = work_end - result_start;
+    const double work_time = work_end - work_start;
 
+    double host_times[] = {work_time, initialization_time, loop_time};
+    double max_host[3];
+    MPI_Reduce(host_times, max_host, 3, MPI_DOUBLE, MPI_MAX, 0, b.comm);
+
+    const char* names[] = {
+        "init_vectors", "apply_A", "dot_partial", "dot_finish", "update", "update_p",
+        "residual", "pack", "unpack", "copy_h2d", "copy_d2h", "mpi_edges", "mpi_sums",
+        "mpi_barrier", "mpi_result"
+    };
+    double times[] = {
+        init_vectors_time, apply_time, dot_partial_time, dot_finish_time, update_time, update_p_time,
+        residual_time, pack_time, unpack_time, copy_h2d_time, copy_d2h_time, mpi_edges_time, mpi_sums_time,
+        mpi_barrier_time, mpi_result_time
+    };
+    const int time_count = sizeof(times) / sizeof(times[0]);
+    double max_times[time_count];
+    MPI_Reduce(times, max_times, time_count, MPI_DOUBLE, MPI_MAX, 0, b.comm);
+
+    const auto shutdown_start = Clock::now();
     for (double* ptr : {gd, gB, w, r, z, p, partial, answer})
     {
         check(cudaFree(ptr));
@@ -616,17 +695,28 @@ int main(int argc, char** argv)
         check(cudaFreeHost(send));
         check(cudaFreeHost(recv));
     }
+    check(cudaEventDestroy(gpu_start));
+    check(cudaEventDestroy(gpu_end));
     MPI_Comm_free(&b.comm);
     check(cudaDeviceReset());
     MPI_Finalize();
+    const auto program_end = Clock::now();
     if (rank == 0)
     {
         cout << std::setprecision(12);
         cout << "M=" << M << " N=" << N << " processes=" << processes << " domain_grid=" << dims[0] << 'x' << dims[1] << '\n';
-        cout << "work_time=" << work_time << '\n';
+        cout << "work_time=" << max_host[0] << '\n';
         cout << "iterations=" << iterations << " max_iterations=" << max_iterations << " step_norm=" << step_norm << " converged=" << converged << '\n';
         cout << "w=" << center << '\n';
         cout << "relative_residual=" << relative_residual << '\n';
+
+        cout << "total_time=" << std::chrono::duration<double>(program_end - program_start).count()
+             << " init_time=" << max_host[1]
+             << " loop_time=" << max_host[2]
+             << " shutdown_time=" << std::chrono::duration<double>(program_end - shutdown_start).count()
+             << '\n';
+        for (int k = 0; k < time_count; k++)
+            cout << names[k] << '=' << max_times[k] << '\n';
     }
     return 0;
 }
