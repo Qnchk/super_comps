@@ -250,6 +250,15 @@ __global__ void update_p(double* p, const double* z, double beta, int count, int
     p[k] = z[k] + beta * p[k];
 }
 
+// После решения r переиспользуется для настоящей невязки.
+__global__ void residual(const double* B, const double* Aw, double* r, int count, int ny, int stride)
+{
+    int q = blockIdx.x * blockDim.x + threadIdx.x;
+    if (q >= count) return;
+    int k = grid_index(q, ny, stride);
+    r[k] = B[k] - Aw[k];
+}
+
 __device__ double warp_sum(double sum)
 {
     for (int step = WARP / 2; step > 0; step /= 2)
@@ -481,6 +490,13 @@ int main(int argc, char** argv)
     double solve_times[] = {solve_end - start, solve_end - loop_start};
     double max_solve[2];
     MPI_Reduce(solve_times, max_solve, 2, MPI_DOUBLE, MPI_MAX, 0, b.comm);
+    // Пересчитываем невязку после основного цикла подсчета.
+    apply_A<<<blocks, THREADS>>>(w, gd, Ap, count, b.ny, b.stride, h1, h2);
+    check(cudaGetLastError());
+    residual<<<blocks, THREADS>>>(gB, Ap, r, count, b.ny, b.stride);
+    check(cudaGetLastError());
+    scalar(r, r, gB, partial, answer, sums, b, processes);
+    double relative_residual = std::sqrt(sums[0] / sums[1]);
     
     int i = M / 2 - first_i + 1;
     int j = N / 2 - first_j + 1;
@@ -505,6 +521,7 @@ int main(int argc, char** argv)
         cout << "time=" << max_solve[0] << " loop_time=" << max_solve[1] << '\n';
         cout << "iterations=" << iterations << " max_iterations=" << max_iterations << " step_norm=" << step_norm << " converged=" << converged << '\n';
         cout << "w=" << center << '\n';
+        cout << "relative_residual=" << relative_residual << '\n';
     }
     return 0;
 }
